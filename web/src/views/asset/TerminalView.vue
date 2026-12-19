@@ -13,9 +13,12 @@ import { downloadAttachment } from '@/utils/download'
 import { getFreshAccessToken } from '@/utils/request'
 
 type TreeNode = AssetTreeNode
-interface Session { key: string; kind: 'ssh' | 'vnc' | 'database'; label: string; host?: Host; database?: DbInstance }
-interface Runtime { terminal: Terminal; fitAddon: FitAddon; socket?: WebSocket; resizeObserver: ResizeObserver; connectTimer?: ReturnType<typeof setTimeout>; reconnectTimer?: ReturnType<typeof setTimeout>; disconnectTimer?: ReturnType<typeof setTimeout>; reconnectAttempts: number; connectionExpired: boolean; heartbeatTimer: ReturnType<typeof setInterval> }
-interface VNCRuntime { rfb: RFB }
+interface Session { key: string; connectionKey: string; kind: 'ssh' | 'vnc' | 'database'; label: string; baseLabel: string; host?: Host; database?: DbInstance }
+interface TerminalView { key: string; element: HTMLElement; terminal: Terminal; fitAddon: FitAddon; resizeObserver: ResizeObserver; fitFrame?: number }
+interface Runtime { key: string; views: Map<string, TerminalView>; outputSessionKey: string; socket?: WebSocket; connectAttempt: number; connectTimer?: ReturnType<typeof setTimeout>; reconnectTimer?: ReturnType<typeof setTimeout>; disconnectTimer?: ReturnType<typeof setTimeout>; reconnectAttempts: number; connectionExpired: boolean; heartbeatTimer: ReturnType<typeof setInterval> }
+interface VNCRuntime { rfb: RFB; element: HTMLElement }
+interface SessionContextMenu { key: string; x: number; y: number }
+interface AssetContextMenu { host: Host; x: number; y: number }
 interface SftpTransferRecord {
   id: number
   name: string
@@ -29,11 +32,36 @@ interface SftpUploadFile { file: File; relativePath: string }
 
 const systemConfig = useSystemConfigStore()
 const treeData = ref<TreeNode[]>([])
-const assetCount = computed(() => treeData.value.reduce((total, node) => total + (node.count || 0), 0))
+function hasVNCConnection(host?: Host) {
+  return Boolean(host?.vnc_port && host.vnc_credential_id)
+}
+function visibleAssetCount(node: TreeNode): number {
+  if (node.type === 'host') return node.host?.status === 1 || hasVNCConnection(node.host) ? 1 : 0
+  if (node.type === 'database') return node.database?.status ? 1 : 0
+  return node.children?.reduce((total, child) => total + visibleAssetCount(child), 0) ?? 0
+}
+function visibleAssetTree(nodes: TreeNode[]): TreeNode[] {
+  return nodes.flatMap(node => {
+    if (node.type === 'group') {
+      return [{ ...node, children: visibleAssetTree(node.children ?? []) }]
+    }
+    if (node.type === 'host') {
+      return node.host?.status === 1 || hasVNCConnection(node.host) ? [node] : []
+    }
+    return node.database?.status ? [node] : []
+  })
+}
+const assetCount = computed(() => treeData.value.reduce((total, node) => total + visibleAssetCount(node), 0))
 const keyword = ref('')
 const treeRef = ref<InstanceType<typeof ElTree>>()
 const sessions = ref<Session[]>([])
 const activeKey = ref<string | null>(null)
+const sessionContextMenu = ref<SessionContextMenu | null>(null)
+const assetContextMenu = ref<AssetContextMenu | null>(null)
+const contextAssetHasConnection = computed(() => {
+  const hostID = assetContextMenu.value?.host.id
+  return hostID !== undefined && sessions.value.some(session => session.host?.id === hostID)
+})
 const connectionChoiceVisible = ref(false)
 const connectionChoiceHost = ref<Host | null>(null)
 const assetPaneWidth = ref(180)
@@ -63,6 +91,7 @@ const sftpRecordPanel = ref<'upload' | 'download' | null>(null)
 const sftpDownloadNames = new Set<string>()
 const sftpTransferControllers = new Map<string, AbortController>()
 let sftpTransferRecordID = 0
+let sessionTabID = 0
 let sftpDragDepth = 0
 let sftpDirectoryRequestID = 0
 type SftpColumn = 'size' | 'modified' | 'permissions'
@@ -77,7 +106,145 @@ const filteredSftpEntries = computed(() => {
   return value ? sftpEntries.value.filter(entry => entry.name.toLowerCase().includes(value)) : sftpEntries.value
 })
 const activeSession = computed(() => sessions.value.find(session => session.key === activeKey.value))
+const contextMenuSession = computed(() => sessions.value.find(session => session.key === sessionContextMenu.value?.key))
 
+function hasConnectionTabs(connectionKey: string) {
+  return sessions.value.some(session => session.connectionKey === connectionKey)
+}
+function reusedSSHSessionCount(connectionKey: string) {
+  return sessions.value.filter(session =>
+    session.kind === 'ssh' &&
+    session.connectionKey === connectionKey &&
+    session.key !== session.connectionKey,
+  ).length
+}
+function terminalCursorLine(view: TerminalView) {
+  const buffer = view.terminal.buffer.active
+  return buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true) ?? ''
+}
+function terminalRuntime(sessionKey: string) {
+  const session = sessions.value.find(item => item.key === sessionKey)
+  return session ? runtimes.get(session.connectionKey) : undefined
+}
+function openSessionContextMenu(event: MouseEvent, session: Session) {
+  event.preventDefault()
+  closeAssetContextMenu()
+  sessionContextMenu.value = {
+    key: session.key,
+    x: Math.max(0, Math.min(event.clientX, window.innerWidth - 176)),
+    y: Math.max(0, Math.min(event.clientY, window.innerHeight - 144)),
+  }
+}
+function closeSessionContextMenu() {
+  sessionContextMenu.value = null
+}
+function openAssetContextMenu(event: MouseEvent, node: TreeNode) {
+  event.preventDefault()
+  closeAssetContextMenu()
+  if (node.type !== 'host' || !node.host) return
+  closeSessionContextMenu()
+  assetContextMenu.value = {
+    host: node.host,
+    x: Math.max(0, Math.min(event.clientX, window.innerWidth - 176)),
+    y: Math.max(0, Math.min(event.clientY, window.innerHeight - 80)),
+  }
+}
+function closeAssetContextMenu() {
+  assetContextMenu.value = null
+}
+function handleSessionMenuPointerDown(event: PointerEvent) {
+  if (!(event.target instanceof Element) || !event.target.closest('.session-context-menu, .asset-context-menu')) {
+    closeSessionContextMenu()
+    closeAssetContextMenu()
+  }
+}
+function handleSessionMenuKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    closeSessionContextMenu()
+    closeAssetContextMenu()
+  }
+}
+function nextDuplicateTabLabel(baseLabel: string) {
+  const labels = new Set(sessions.value.map(session => session.label))
+  if (!labels.has(baseLabel)) return baseLabel
+  let number = 2
+  while (labels.has(`${baseLabel} (${number})`)) number += 1
+  return `${baseLabel} (${number})`
+}
+function createSessionTab(source: Session, reuse: boolean) {
+  const id = ++sessionTabID
+  const key = `${source.connectionKey}:${reuse ? 'reuse' : 'new'}:${id}`
+  const session: Session = {
+    ...source,
+    key,
+    connectionKey: reuse ? source.connectionKey : key,
+    label: nextDuplicateTabLabel(source.baseLabel),
+  }
+  sessions.value.push(session)
+  activeKey.value = session.key
+  void initializeSession(session)
+}
+function runSessionContextAction(action: 'reconnect' | 'reuse' | 'new' | 'disconnect') {
+  const key = sessionContextMenu.value?.key
+  closeSessionContextMenu()
+  if (!key) return
+  const session = sessions.value.find(item => item.key === key)
+  if (!session) return
+  if (action === 'reconnect') {
+    void reconnectSession(key)
+  } else if (action === 'reuse' && session.kind === 'ssh') {
+    createSessionTab(session, true)
+  } else if (action === 'new' && session.kind === 'ssh') {
+    createSessionTab(session, false)
+  } else if (action === 'disconnect') {
+    sessions.value
+      .filter(item => item.connectionKey === session.connectionKey)
+      .map(item => item.key)
+      .forEach(closeSession)
+  }
+}
+function disconnectAssetSessions(host: Host) {
+  const connectionKeys = new Set(
+    sessions.value
+      .filter(session => session.host?.id === host.id)
+      .map(session => session.connectionKey),
+  )
+  connectionKeys.forEach(connectionKey => {
+    const runtime = runtimes.get(connectionKey)
+    if (runtime) {
+      clearTimeout(runtime.connectTimer)
+      clearTimeout(runtime.reconnectTimer)
+      clearTimeout(runtime.disconnectTimer)
+      runtime.disconnectTimer = undefined
+      runtime.connectAttempt += 1
+      runtime.connectionExpired = true
+      runtime.reconnectAttempts = 0
+      const socket = runtime.socket
+      runtime.socket = undefined
+      socket?.close()
+      runtime.views.forEach(view => view.terminal.writeln('\r\n连接已断开'))
+    }
+    const vncRuntime = vncRuntimes.get(connectionKey)
+    if (vncRuntime) {
+      vncRuntime.rfb.disconnect()
+      vncRuntime.element.remove()
+      vncRuntimes.delete(connectionKey)
+    }
+  })
+}
+function runAssetContextAction(action: 'new' | 'disconnect') {
+  const host = assetContextMenu.value?.host
+  closeAssetContextMenu()
+  if (!host) return
+  if (action === 'new') {
+    if (!host.port || !host.credential_id) return
+    const existing = sessions.value.find(session => session.kind === 'ssh' && session.host?.id === host.id)
+    if (existing) createSessionTab(existing, false)
+    else void openTerminal(host)
+    return
+  }
+  disconnectAssetSessions(host)
+}
 function setTerminalElement(key: string, element: unknown) {
   if (element instanceof HTMLElement) terminalElements.set(key, element)
   else terminalElements.delete(key)
@@ -141,29 +308,51 @@ function vncSocketURL(host: Host, token: string) {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${protocol}//${window.location.host}/api/v1/assets/terminal/vnc/connect/${host.id}?token=${encodeURIComponent(token)}`
 }
-function sendResize(runtime: Runtime) {
-  if (runtime.socket?.readyState === WebSocket.OPEN) runtime.socket.send(JSON.stringify({ type: 'resize', cols: runtime.terminal.cols, rows: runtime.terminal.rows }))
+function sendResize(runtime: Runtime, view: TerminalView) {
+  if (runtime.socket?.readyState === WebSocket.OPEN) {
+    runtime.socket.send(JSON.stringify({ type: 'resize', cols: view.terminal.cols, rows: view.terminal.rows }))
+  }
 }
-function fitTerminal(fitAddon: FitAddon, runtime?: Runtime) {
-  requestAnimationFrame(() => {
-    fitAddon.fit()
-    if (runtime) sendResize(runtime)
+function fitTerminal(runtime: Runtime, view: TerminalView) {
+  if (view.fitFrame !== undefined) cancelAnimationFrame(view.fitFrame)
+  view.fitFrame = requestAnimationFrame(() => {
+    view.fitFrame = undefined
+    if (runtimes.get(runtime.key) !== runtime || runtime.views.get(view.key) !== view) return
+    const { width, height } = view.element.getBoundingClientRect()
+    if (width <= 0 || height <= 0) return
+    view.fitAddon.fit()
+    if (activeKey.value === view.key) sendResize(runtime, view)
   })
 }
-async function connectTerminalSocket(session: Session, runtime: Runtime) {
+function connectionView(runtime: Runtime, preferredKey?: string) {
+  const key = preferredKey && runtime.views.has(preferredKey)
+    ? preferredKey
+    : sessions.value.find(session => session.connectionKey === runtime.key && runtime.views.has(session.key))?.key
+  if (!key) return undefined
+  const session = sessions.value.find(item => item.key === key)
+  const view = runtime.views.get(key)
+  return session && view ? { session, view } : undefined
+}
+async function connectTerminalSocket(runtime: Runtime) {
+  const attempt = ++runtime.connectAttempt
+  let target = connectionView(runtime, activeKey.value ?? undefined) ?? connectionView(runtime, runtime.outputSessionKey)
+  if (!target) return
   let token: string
   try {
     token = await getFreshAccessToken()
   } catch {
-    if (runtimes.get(session.key) === runtime) {
+    if (attempt !== runtime.connectAttempt) return
+    if (runtimes.get(runtime.key) === runtime) {
       runtime.connectionExpired = true
-      runtime.terminal.writeln('\r\n登录状态无法续期，请重新登录')
+      target.view.terminal.writeln('\r\n登录状态无法续期，请重新登录')
     }
     return
   }
-  if (runtime.connectionExpired || runtimes.get(session.key) !== runtime || !sessions.value.some(item => item.key === session.key)) return
+  target = connectionView(runtime, activeKey.value ?? undefined) ?? connectionView(runtime, runtime.outputSessionKey)
+  if (attempt !== runtime.connectAttempt || runtime.connectionExpired || !target ||
+    runtimes.get(runtime.key) !== runtime || !hasConnectionTabs(runtime.key)) return
 
-  const socket = new WebSocket(socketURL(session, runtime.terminal, token))
+  const socket = new WebSocket(socketURL(target.session, target.view.terminal, token))
   socket.binaryType = 'arraybuffer'
   runtime.socket = socket
   runtime.connectTimer = setTimeout(() => {
@@ -176,30 +365,35 @@ async function connectTerminalSocket(session: Session, runtime: Runtime) {
     runtime.disconnectTimer = undefined
     runtime.connectionExpired = false
     runtime.reconnectAttempts = 0
-    fitTerminal(runtime.fitAddon, runtime)
-    runtime.terminal.focus()
+    const view = connectionView(runtime, activeKey.value ?? undefined) ?? connectionView(runtime, runtime.outputSessionKey)
+    if (view) {
+      fitTerminal(runtime, view.view)
+      view.view.terminal.focus()
+    }
   }
   socket.onmessage = event => {
-    if (runtime.socket === socket) runtime.terminal.write(event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : String(event.data))
+    if (runtime.socket !== socket) return
+    const view = connectionView(runtime, runtime.outputSessionKey)?.view
+    view?.terminal.write(event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : String(event.data))
   }
   socket.onclose = () => {
     clearTimeout(runtime.connectTimer)
-    if (runtime.socket !== socket || runtimes.get(session.key) !== runtime || !sessions.value.some(item => item.key === session.key)) return
+    if (runtime.socket !== socket || runtimes.get(runtime.key) !== runtime || !hasConnectionTabs(runtime.key)) return
     if (runtime.connectionExpired) return
     if (runtime.disconnectTimer === undefined) {
       runtime.disconnectTimer = setTimeout(() => {
-        if (runtimes.get(session.key) !== runtime || !sessions.value.some(item => item.key === session.key)) return
+        if (runtimes.get(runtime.key) !== runtime || !hasConnectionTabs(runtime.key)) return
         runtime.connectionExpired = true
         clearTimeout(runtime.reconnectTimer)
         runtime.socket?.close()
-        runtime.terminal.writeln('\r\n连接已断开')
+        connectionView(runtime, runtime.outputSessionKey)?.view.terminal.writeln('\r\n连接已断开')
       }, 120000)
     }
     runtime.reconnectAttempts += 1
     const delay = Math.min(1000 * 2 ** Math.min(runtime.reconnectAttempts - 1, 5), 30000)
     runtime.reconnectTimer = setTimeout(() => {
-      if (!runtime.connectionExpired && runtimes.get(session.key) === runtime && sessions.value.some(item => item.key === session.key)) {
-        connectTerminalSocket(session, runtime)
+      if (!runtime.connectionExpired && runtimes.get(runtime.key) === runtime && hasConnectionTabs(runtime.key)) {
+        void connectTerminalSocket(runtime)
       }
     }, delay)
   }
@@ -207,8 +401,10 @@ async function connectTerminalSocket(session: Session, runtime: Runtime) {
 async function initializeSession(session: Session) {
   await nextTick()
   if (session.kind === 'vnc') {
-    const element = vncElements.get(session.key)
-    if (!element || vncRuntimes.has(session.key) || !session.host) return
+    const element = vncElements.get(session.connectionKey)
+    if (!element || !session.host) return
+    const existingRuntime = vncRuntimes.get(session.connectionKey)
+    if (existingRuntime) return
     let token: string
     try {
       token = await getFreshAccessToken()
@@ -216,9 +412,15 @@ async function initializeSession(session: Session) {
       ElMessage.error('登录状态无法续期，请重新登录')
       return
     }
-    if (vncRuntimes.has(session.key) || !sessions.value.some(item => item.key === session.key)) return
-    element.replaceChildren()
-    const rfb = new RFB(element, vncSocketURL(session.host, token), { shared: true })
+    const connectedRuntime = vncRuntimes.get(session.connectionKey)
+    if (connectedRuntime) return
+    if (!hasConnectionTabs(session.connectionKey)) return
+    const renderElement = vncElements.get(session.connectionKey)
+    if (!renderElement) return
+    const rfbElement = document.createElement('div')
+    rfbElement.className = 'vnc-runtime'
+    renderElement.appendChild(rfbElement)
+    const rfb = new RFB(rfbElement, vncSocketURL(session.host, token), { shared: true })
     rfb.scaleViewport = true
     rfb.resizeSession = true
     rfb.focusOnClick = true
@@ -230,30 +432,72 @@ async function initializeSession(session: Session) {
     rfb.addEventListener('disconnect', (event: Event) => {
       if (!(event as CustomEvent<{ clean?: boolean }>).detail?.clean) ElMessage.error('VNC 连接已断开')
     })
-    vncRuntimes.set(session.key, { rfb })
+    vncRuntimes.set(session.connectionKey, { rfb, element: rfbElement })
     return
   }
   const element = terminalElements.get(session.key)
-  if (!element || runtimes.has(session.key)) return
+  if (!element) return
+  let runtime = runtimes.get(session.connectionKey)
+  if (runtime?.views.has(session.key)) return
   const terminal = new Terminal({ cursorBlink: true, fontSize: 11, lineHeight: 1.2, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace', theme: { background: '#1d1e20', foreground: '#d7dae0', cursor: '#f5f5f5', selectionBackground: '#42556d' } })
   const fitAddon = new FitAddon()
   terminal.loadAddon(fitAddon)
   terminal.open(element)
   fitAddon.fit()
+  if (!terminal.element) {
+    terminal.dispose()
+    ElMessage.error('终端初始化失败')
+    return
+  }
+  const shouldConnect = !runtime
+  if (!runtime) {
+    runtime = {
+      key: session.connectionKey,
+      views: new Map(),
+      outputSessionKey: session.key,
+      connectAttempt: 0,
+      heartbeatTimer: setInterval(() => {
+        const socket = runtimes.get(session.connectionKey)?.socket
+        if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'heartbeat' }))
+      }, 25000),
+      reconnectAttempts: 0,
+      connectionExpired: false,
+    }
+    runtimes.set(session.connectionKey, runtime)
+  }
   const target = session.host
     ? `${session.host.name}（${session.host.ip}:${session.host.port}）`
     : `${session.database?.name}（${session.database?.host}:${session.database?.port}）`
+  const isReuse = runtime.views.size > 0
   terminal.writeln(`正在连接 ${target}...`)
-  const resizeObserver = new ResizeObserver(() => fitTerminal(fitAddon, runtimes.get(session.key)))
-  const heartbeatTimer = setInterval(() => {
-    const socket = runtimes.get(session.key)?.socket
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'heartbeat' }))
-  }, 25000)
-  const runtime: Runtime = { terminal, fitAddon, resizeObserver, heartbeatTimer, reconnectAttempts: 0, connectionExpired: false }
-  runtimes.set(session.key, runtime)
-  terminal.onData(data => runtime.socket?.readyState === WebSocket.OPEN && runtime.socket.send(data))
-  connectTerminalSocket(session, runtime)
-  resizeObserver.observe(element)
+  if (isReuse) {
+    terminal.writeln(`复用 SSH 会话数 ${reusedSSHSessionCount(session.connectionKey)}`)
+    const sourceView = runtime.views.get(runtime.outputSessionKey) ?? runtime.views.values().next().value
+    const cursorLine = sourceView ? terminalCursorLine(sourceView) : ''
+    if (cursorLine) terminal.write(cursorLine)
+  }
+  const view: TerminalView = {
+    key: session.key,
+    element,
+    terminal,
+    fitAddon,
+    resizeObserver: new ResizeObserver(() => {
+      const currentRuntime = runtimes.get(session.connectionKey)
+      const currentView = currentRuntime?.views.get(session.key)
+      if (currentRuntime && currentView) fitTerminal(currentRuntime, currentView)
+    }),
+  }
+  runtime.views.set(session.key, view)
+  terminal.onData(data => {
+    if (runtimes.get(runtime.key) !== runtime || runtime.views.get(view.key) !== view) return
+    const socket = runtime.socket
+    if (socket?.readyState !== WebSocket.OPEN) return
+    runtime.outputSessionKey = view.key
+    socket.send(data)
+  })
+  fitTerminal(runtime, view)
+  view.resizeObserver.observe(element)
+  if (shouldConnect) void connectTerminalSocket(runtime)
 }
 async function openTerminal(host?: Host) {
   if (!host) return
@@ -262,9 +506,9 @@ async function openTerminal(host?: Host) {
     return
   }
   const key = `host:${host.id}`
-  const existing = sessions.value.find(session => session.key === key)
+  const existing = sessions.value.find(session => session.kind === 'ssh' && session.host?.id === host.id)
   if (existing) { activateSession(existing.key); return }
-  const session: Session = { key, kind: 'ssh', label: host.name, host }
+  const session: Session = { key, connectionKey: key, kind: 'ssh', label: nextDuplicateTabLabel(host.name), baseLabel: host.name, host }
   sessions.value.push(session)
   activeKey.value = session.key
   await initializeSession(session)
@@ -276,9 +520,10 @@ async function openVNCTerminal(host?: Host) {
     return
   }
   const key = `vnc:${host.id}`
-  const existing = sessions.value.find(session => session.key === key)
+  const existing = sessions.value.find(session => session.kind === 'vnc' && session.host?.id === host.id)
   if (existing) { activateSession(existing.key); return }
-  const session: Session = { key, kind: 'vnc', label: `${host.name} VNC`, host }
+  const label = `${host.name} VNC`
+  const session: Session = { key, connectionKey: key, kind: 'vnc', label: nextDuplicateTabLabel(label), baseLabel: label, host }
   sessions.value.push(session)
   activeKey.value = session.key
   await initializeSession(session)
@@ -312,25 +557,35 @@ function chooseHostConnection(kind: 'ssh' | 'vnc') {
 async function openDatabaseTerminal(database?: DbInstance) {
   if (!database) return
   const key = `database:${database.id}`
-  const existing = sessions.value.find(session => session.key === key)
+  const existing = sessions.value.find(session => session.kind === 'database' && session.database?.id === database.id)
   if (existing) { activateSession(existing.key); return }
-  const session: Session = { key, kind: 'database', label: database.name, database }
+  const session: Session = { key, connectionKey: key, kind: 'database', label: nextDuplicateTabLabel(database.name), baseLabel: database.name, database }
   sessions.value.push(session)
   activeKey.value = session.key
   await initializeSession(session)
 }
 function activateSession(key: string) {
+  closeSessionContextMenu()
   activeKey.value = key
   void nextTick(() => {
-    runtimes.get(key)?.fitAddon.fit()
-    runtimes.get(key)?.terminal.focus()
-    vncRuntimes.get(key)?.rfb.focus()
+    const runtime = terminalRuntime(key)
+    const view = runtime?.views.get(key)
+    if (runtime && view) {
+      fitTerminal(runtime, view)
+      view.terminal.focus()
+    }
+    const session = sessions.value.find(item => item.key === key)
+    const vncRuntime = session ? vncRuntimes.get(session.connectionKey) : undefined
+    if (vncRuntime) {
+      vncRuntime.rfb.focus()
+    }
   })
 }
 function clearTerminal() {
-  const runtime = activeKey.value === null ? undefined : runtimes.get(activeKey.value)
-  runtime?.terminal.clear()
-  runtime?.terminal.focus()
+  const runtime = activeKey.value === null ? undefined : terminalRuntime(activeKey.value)
+  const view = activeKey.value === null ? undefined : runtime?.views.get(activeKey.value)
+  view?.terminal.clear()
+  view?.terminal.focus()
 }
 function openSftp() {
   const session = activeSession.value
@@ -354,11 +609,10 @@ function closeSftp() {
   sftpUploadMenuVisible.value = false
   sftpRecordPanel.value = null
   sftpSelected.value = []
-  const sessionKey = originKey === null ? null : `host:${originKey}`
-  if (sessionKey !== null && sessions.value.some(session => session.key === sessionKey)) {
-    activeKey.value = sessionKey
-    void nextTick(() => { runtimes.get(sessionKey)?.fitAddon.fit(); runtimes.get(sessionKey)?.terminal.focus() })
-  }
+  const session = originKey === null
+    ? undefined
+    : sessions.value.find(item => item.kind === 'ssh' && item.host?.id === originKey)
+  if (session) activateSession(session.key)
 }
 function goSftpParent() {
   if (sftpCommittedPath.value === '/') return
@@ -629,58 +883,107 @@ function toggleSftpSearch() {
   sftpSearchVisible.value = !sftpSearchVisible.value
   if (sftpSearchVisible.value) void nextTick(() => sftpSearchInput.value?.focus())
 }
-async function reconnectSession() {
-  if (activeKey.value === null) return
-  const session = sessions.value.find(item => item.key === activeKey.value)
+async function reconnectSession(sessionKey = activeKey.value) {
+  if (sessionKey === null) return
+  const session = sessions.value.find(item => item.key === sessionKey)
   if (!session) return
+  activeKey.value = session.key
   if (session.kind === 'vnc') {
-    vncRuntimes.get(session.key)?.rfb.disconnect()
-    vncRuntimes.delete(session.key)
+    const runtime = vncRuntimes.get(session.connectionKey)
+    runtime?.rfb.disconnect()
+    runtime?.element.remove()
+    vncRuntimes.delete(session.connectionKey)
     await initializeSession(session)
     return
   }
-  const runtime = runtimes.get(activeKey.value)
-  if (!runtime) return
+  const runtime = runtimes.get(session.connectionKey)
+  if (!runtime) {
+    await initializeSession(session)
+    return
+  }
   clearTimeout(runtime.connectTimer)
   clearTimeout(runtime.reconnectTimer)
   clearTimeout(runtime.disconnectTimer)
-  clearInterval(runtime.heartbeatTimer)
-  runtime.resizeObserver.disconnect()
-  runtime.socket?.close()
-  runtime.terminal.dispose()
-  runtimes.delete(activeKey.value)
-  await initializeSession(session)
+  runtime.disconnectTimer = undefined
+  runtime.connectAttempt += 1
+  const socket = runtime.socket
+  runtime.socket = undefined
+  socket?.close()
+  runtime.connectionExpired = false
+  runtime.reconnectAttempts = 0
+  void connectTerminalSocket(runtime)
 }
-function disposeSession(key: string) {
-  const runtime = runtimes.get(key)
+function disposeTerminalView(view: TerminalView) {
+  if (view.fitFrame !== undefined) cancelAnimationFrame(view.fitFrame)
+  view.resizeObserver.disconnect()
+  view.terminal.dispose()
+}
+function disposeConnection(connectionKey: string) {
+  const runtime = runtimes.get(connectionKey)
+  if (runtime) runtime.connectAttempt += 1
   if (runtime) clearTimeout(runtime.connectTimer)
   if (runtime) clearTimeout(runtime.reconnectTimer)
   if (runtime) clearTimeout(runtime.disconnectTimer)
   if (runtime) clearInterval(runtime.heartbeatTimer)
-  runtime?.resizeObserver.disconnect()
   runtime?.socket?.close()
-  runtime?.terminal.dispose()
-  runtimes.delete(key)
-  terminalElements.delete(key)
-  vncRuntimes.get(key)?.rfb.disconnect()
-  vncRuntimes.delete(key)
-  vncElements.delete(key)
+  runtime?.views.forEach(disposeTerminalView)
+  runtime?.views.clear()
+  runtimes.delete(connectionKey)
+  const vncRuntime = vncRuntimes.get(connectionKey)
+  vncRuntime?.rfb.disconnect()
+  vncRuntime?.element.remove()
+  vncRuntimes.delete(connectionKey)
+}
+function disposeSession(key: string) {
+  const session = sessions.value.find(item => item.key === key)
+  if (!session) return
+  terminalElements.delete(session.key)
+  const hasOtherTabs = sessions.value.some(item => item.key !== key && item.connectionKey === session.connectionKey)
+  if (hasOtherTabs) {
+    const runtime = runtimes.get(session.connectionKey)
+    const view = runtime?.views.get(session.key)
+    if (runtime && view) {
+      disposeTerminalView(view)
+      runtime.views.delete(session.key)
+      if (runtime.outputSessionKey === session.key) {
+        runtime.outputSessionKey = runtime.views.keys().next().value ??
+          sessions.value.find(item => item.key !== key && item.connectionKey === session.connectionKey)?.key ?? ''
+      }
+    }
+    return
+  }
+  vncElements.delete(session.connectionKey)
+  disposeConnection(session.connectionKey)
 }
 function closeSession(key: string) {
   const index = sessions.value.findIndex(session => session.key === key)
   if (index < 0) return
+  const wasActive = activeKey.value === key
   disposeSession(key)
   sessions.value.splice(index, 1)
-  if (activeKey.value === key) activeKey.value = sessions.value[Math.min(index, sessions.value.length - 1)]?.key ?? null
+  if (wasActive) {
+    const nextSession = sessions.value[Math.min(index, sessions.value.length - 1)]
+    if (nextSession) activateSession(nextSession.key)
+    else activeKey.value = null
+  }
 }
 async function load() {
   const result = await getTerminalAssetTree()
-  treeData.value = result.data.data
+  treeData.value = visibleAssetTree(result.data.data)
 }
 watch(keyword, value => treeRef.value?.filter(value))
-onMounted(() => { void systemConfig.fetchConfig(); void load().catch(() => ElMessage.error('读取资产失败')) })
+onMounted(() => {
+  document.addEventListener('pointerdown', handleSessionMenuPointerDown)
+  document.addEventListener('keydown', handleSessionMenuKeydown)
+  void systemConfig.fetchConfig()
+  void load().catch(() => ElMessage.error('读取资产失败'))
+})
 onBeforeUnmount(() => {
-  sessions.value.forEach(session => disposeSession(session.key))
+  new Set(sessions.value.map(session => session.connectionKey)).forEach(disposeConnection)
+  terminalElements.clear()
+  vncElements.clear()
+  document.removeEventListener('pointerdown', handleSessionMenuPointerDown)
+  document.removeEventListener('keydown', handleSessionMenuKeydown)
   document.removeEventListener('pointermove', moveAssetPane)
   document.removeEventListener('pointerup', stopAssetPaneDrag)
   stopSftpColumnResize()
@@ -701,6 +1004,7 @@ onBeforeUnmount(() => {
           :filter-node-method="filterTree" :expand-on-click-node="true">
           <template #default="{ data, node }"><span class="tree-node"
               :class="[`is-${data.type}`, { 'asset-tree-leaf': data.type !== 'group' }]"
+              @contextmenu.prevent.stop="openAssetContextMenu($event, data)"
               @dblclick.stop="data.type === 'host' ? openHostConnection(data.host) : data.type === 'database' && openDatabaseTerminal(data.database)"><el-icon
                 v-if="data.type === 'group'" class="group-folder-icon" @click.stop="node.expanded = !node.expanded">
                 <FolderOpened v-if="node.expanded" />
@@ -721,7 +1025,7 @@ onBeforeUnmount(() => {
                 class="database-type-badge terminal-kind-action is-vnc" title="打开 VNC 远程桌面"
                 @click.stop="void openVNCTerminal(data.host)">VNC</small><small
                 v-if="data.type === 'group'">({{
-                  data.count }})</small><i v-else-if="data.type === 'host'"
+                  visibleAssetCount(data) }})</small><i v-else-if="data.type === 'host'"
                 :class="{ online: data.host?.status === 1 }" /><i v-else-if="data.type === 'database'"
                 :class="{ online: data.database?.status }" /></span></template>
         </el-tree>
@@ -739,7 +1043,8 @@ onBeforeUnmount(() => {
               <Monitor />
             </el-icon>新建终端<span /></div>
           <button v-for="session in sessions" :key="session.key" type="button" class="session-tab"
-            :class="{ active: activeKey === session.key }" @click="activateSession(session.key)"><el-icon>
+            :class="{ active: activeKey === session.key }" @click="activateSession(session.key)"
+            @contextmenu.prevent.stop="openSessionContextMenu($event, session)"><el-icon>
               <component :is="session.kind === 'database' ? Coin : Platform" />
             </el-icon><span>{{ session.label }}</span><i v-if="session.host"
               :class="{ online: session.host.status === 1 }" /><el-icon class="close"
@@ -767,7 +1072,7 @@ onBeforeUnmount(() => {
             </el-icon><strong>双击资产打开连接</strong><span>在左侧资产分组中选择主机或数据库</span></div>
           <template v-for="session in sessions" :key="session.key">
             <div v-if="session.kind === 'vnc'" v-show="activeKey === session.key"
-              :ref="element => setVNCElement(session.key, element)" class="vnc-body" />
+              :ref="element => setVNCElement(session.connectionKey, element)" class="vnc-body" />
             <div v-else v-show="activeKey === session.key"
               :ref="element => setTerminalElement(session.key, element)" class="terminal-body" />
           </template>
@@ -902,6 +1207,23 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </main>
+    <div v-if="sessionContextMenu" class="session-context-menu" role="menu" @pointerdown.stop
+      @contextmenu.prevent :style="{ left: `${sessionContextMenu.x}px`, top: `${sessionContextMenu.y}px` }">
+      <button type="button" role="menuitem" @click.stop="runSessionContextAction('reconnect')">重新连接</button>
+      <button type="button" role="menuitem" :disabled="contextMenuSession?.kind !== 'ssh'"
+        @click.stop="runSessionContextAction('reuse')">复用连接</button>
+      <button type="button" role="menuitem" :disabled="contextMenuSession?.kind !== 'ssh'"
+        @click.stop="runSessionContextAction('new')">新建连接</button>
+      <button type="button" role="menuitem" class="is-danger" @click.stop="runSessionContextAction('disconnect')">断开连接</button>
+    </div>
+    <div v-if="assetContextMenu" class="session-context-menu asset-context-menu" role="menu" @pointerdown.stop
+      @contextmenu.prevent :style="{ left: `${assetContextMenu.x}px`, top: `${assetContextMenu.y}px` }">
+      <button type="button" role="menuitem"
+        :disabled="!assetContextMenu.host.port || !assetContextMenu.host.credential_id"
+        @click.stop="runAssetContextAction('new')">新建连接</button>
+      <button type="button" role="menuitem" class="is-danger" :disabled="!contextAssetHasConnection"
+        @click.stop="runAssetContextAction('disconnect')">断开连接</button>
+    </div>
     <el-dialog v-model="connectionChoiceVisible" class="connection-choice-dialog" width="360px"
       :title="`选择 ${connectionChoiceHost?.name || ''} 的连接方式`" append-to-body
       @closed="connectionChoiceHost = null">
@@ -1102,10 +1424,6 @@ onBeforeUnmount(() => {
   border-radius: 5px
 }
 
-.asset-tree :deep(.el-tree-node__content:has(.asset-tree-leaf)) {
-  padding-left: 36px !important
-}
-
 .asset-tree :deep(.el-tree-node__expand-icon) {
   display: none
 }
@@ -1246,6 +1564,7 @@ onBeforeUnmount(() => {
 
 .terminal-stage {
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -1373,7 +1692,7 @@ onBeforeUnmount(() => {
 
 .terminal-body {
   position: absolute;
-  inset: 0 0 16px;
+  inset: 0;
   padding: 10px 12px;
   box-sizing: border-box;
   overflow: hidden
@@ -1390,8 +1709,69 @@ onBeforeUnmount(() => {
   background: #111214
 }
 
+.vnc-runtime {
+  position: absolute;
+  inset: 0
+}
+
 .vnc-body :deep(canvas) {
   outline: none
+}
+
+.session-context-menu {
+  position: fixed;
+  z-index: 20;
+  width: 168px;
+  padding: 4px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #45464a;
+  border-radius: 7px;
+  background: #292a2d;
+  box-shadow: 0 8px 20px rgb(0 0 0 / 35%)
+}
+
+.session-context-menu button {
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  color: #d7dae0;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  text-align: left
+}
+
+.session-context-menu button:hover,
+.session-context-menu button:focus-visible {
+  outline: none;
+  background: #3b3c40
+}
+
+.session-context-menu button:disabled {
+  color: #777a80;
+  cursor: not-allowed
+}
+
+.session-context-menu button:disabled:hover,
+.session-context-menu button:disabled:focus-visible {
+  background: transparent
+}
+
+.session-context-menu button.is-danger {
+  color: #f56c6c
+}
+
+.session-context-menu button.is-danger:disabled {
+  color: #8f6666
+}
+
+.session-context-menu button.is-danger:hover,
+.session-context-menu button.is-danger:focus-visible {
+  color: #ff8585;
+  background: rgb(245 108 108 / 12%)
 }
 
 .terminal-empty {
