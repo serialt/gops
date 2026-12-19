@@ -10,6 +10,7 @@ import gopsLogoUrl from '@/assets/gops.svg'
 import { cancelSftpTransfer, downloadSftp, getSftpTransferProgress, getTerminalAssetTree, listSftp, uploadSftp, type AssetTreeNode, type DbInstance, type Host, type SftpEntry } from '@/api/asset'
 import { useSystemConfigStore } from '@/stores/system-config'
 import { downloadAttachment } from '@/utils/download'
+import { getFreshAccessToken } from '@/utils/request'
 
 type TreeNode = AssetTreeNode
 interface Session { key: string; kind: 'ssh' | 'vnc' | 'database'; label: string; host?: Host; database?: DbInstance }
@@ -129,17 +130,15 @@ function stopAssetPaneDrag() {
   window.getSelection()?.removeAllRanges()
 }
 function toggleAssetPane() { assetPaneWidth.value = assetPaneWidth.value === 0 ? 260 : 0 }
-function socketURL(session: Session, terminal: Terminal) {
+function socketURL(session: Session, terminal: Terminal, token: string) {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const token = localStorage.getItem('token') || ''
   const endpoint = session.kind === 'ssh'
     ? `/api/v1/assets/terminal/connect/${session.host?.id}`
     : `/api/v1/assets/terminal/database/connect/${session.database?.id}`
   return `${protocol}//${window.location.host}${endpoint}?token=${encodeURIComponent(token)}&cols=${terminal.cols}&rows=${terminal.rows}`
 }
-function vncSocketURL(host: Host) {
+function vncSocketURL(host: Host, token: string) {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const token = localStorage.getItem('token') || ''
   return `${protocol}//${window.location.host}/api/v1/assets/terminal/vnc/connect/${host.id}?token=${encodeURIComponent(token)}`
 }
 function sendResize(runtime: Runtime) {
@@ -151,8 +150,20 @@ function fitTerminal(fitAddon: FitAddon, runtime?: Runtime) {
     if (runtime) sendResize(runtime)
   })
 }
-function connectTerminalSocket(session: Session, runtime: Runtime) {
-  const socket = new WebSocket(socketURL(session, runtime.terminal))
+async function connectTerminalSocket(session: Session, runtime: Runtime) {
+  let token: string
+  try {
+    token = await getFreshAccessToken()
+  } catch {
+    if (runtimes.get(session.key) === runtime) {
+      runtime.connectionExpired = true
+      runtime.terminal.writeln('\r\n登录状态无法续期，请重新登录')
+    }
+    return
+  }
+  if (runtime.connectionExpired || runtimes.get(session.key) !== runtime || !sessions.value.some(item => item.key === session.key)) return
+
+  const socket = new WebSocket(socketURL(session, runtime.terminal, token))
   socket.binaryType = 'arraybuffer'
   runtime.socket = socket
   runtime.connectTimer = setTimeout(() => {
@@ -198,8 +209,16 @@ async function initializeSession(session: Session) {
   if (session.kind === 'vnc') {
     const element = vncElements.get(session.key)
     if (!element || vncRuntimes.has(session.key) || !session.host) return
+    let token: string
+    try {
+      token = await getFreshAccessToken()
+    } catch {
+      ElMessage.error('登录状态无法续期，请重新登录')
+      return
+    }
+    if (vncRuntimes.has(session.key) || !sessions.value.some(item => item.key === session.key)) return
     element.replaceChildren()
-    const rfb = new RFB(element, vncSocketURL(session.host), { shared: true })
+    const rfb = new RFB(element, vncSocketURL(session.host, token), { shared: true })
     rfb.scaleViewport = true
     rfb.resizeSession = true
     rfb.focusOnClick = true

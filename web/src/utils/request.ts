@@ -50,6 +50,37 @@ async function renewAccessToken() {
   return refreshPromise
 }
 
+function accessTokenExpiresAt(token: string) {
+  try {
+    const payload = token.split('.')[1]
+    if (!payload) return undefined
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
+    const bytes = Uint8Array.from(atob(padded), character => character.charCodeAt(0))
+    const claims: unknown = JSON.parse(new TextDecoder().decode(bytes))
+    if (typeof claims === 'object' && claims !== null && 'exp' in claims && typeof claims.exp === 'number') {
+      return claims.exp
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+export async function getFreshAccessToken() {
+  const token = localStorage.getItem('token')
+  const expiresAt = token ? accessTokenExpiresAt(token) : undefined
+  if (token && expiresAt !== undefined && expiresAt * 1000 > Date.now() + 60_000) return token
+
+  try {
+    return await renewAccessToken()
+  } catch (error) {
+    clearTokens()
+    redirectToLogin()
+    throw error
+  }
+}
+
 function redirectToError(status: 401 | 403 | 429) {
   const targetPath = `/${status}`
   if (isRedirecting || location.pathname === targetPath) return
