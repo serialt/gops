@@ -1693,13 +1693,14 @@ onBeforeUnmount(() => {
 .terminal-body {
   position: absolute;
   inset: 0;
-  padding: 10px 12px;
   box-sizing: border-box;
   overflow: hidden
 }
 
 .terminal-body :deep(.xterm) {
-  height: 100%
+  height: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px 13.2px
 }
 
 .vnc-body {
